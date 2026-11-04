@@ -1899,29 +1899,6 @@ required_tech(i_subtech,st,t)$tmodel_new(t)
 $endif.req_tech_fill
 
 
-*==========================================================
-*--- Interconnection queues (Capacity deployment limit) ---
-*==========================================================
-$onempty
-table cap_limit(tg,r,allt) "--MW-- capacity deployment limit by region and technology based on interconnection queues"
-$offlisting
-$ondelim
-$include inputs_case%ds%cap_limit.csv
-$offdelim
-$onlisting
-;
-$offempty
-
-
-parameter cap_penalty(tg) "--per MW-- cost penalty for capacity deployment above cap limit"
-/
-$offlisting
-$ondelim
-$include inputs_case%ds%cap_penalty.csv
-$offdelim
-$onlisting
-/ ;
-
 *=============================================
 * -- Explicit spur-line capacity (if used) --
 *=============================================
