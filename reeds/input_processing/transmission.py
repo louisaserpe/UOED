@@ -65,9 +65,22 @@ def _make_line(row):
     return shapely.LineString([[row.start_lon, row.start_lat], [row.end_lon, row.end_lat]])
 
 
-def read_county_overlay(case, suffix=''):
-    """Read the county overlay file for the given case and suffix."""
-    sw = reeds.io.get_switches(case)
+def get_countyhash2zone(case, **kwargs):
+    sw = reeds.io.get_switches(case, **kwargs)
+    hashfunc = reeds.inputs.get_itl_config()['hashfunc']
+    county2zone = reeds.io.get_county2zone(GSw_ZoneSet=sw.GSw_ZoneSet)
+    countyhash2zone = pd.Series(
+        index=[
+            reeds.inputs.hash_counties([fips], hashfunc=hashfunc)
+            for fips in county2zone.index
+        ],
+        data=county2zone.values,
+    )
+    return countyhash2zone
+
+
+def read_county_overlay(case, suffix='', **kwargs):
+    sw = reeds.io.get_switches(case, **kwargs)
     if sw.GSw_TransCountyOverlay == 'none':
         return None
 
@@ -96,23 +109,58 @@ def read_county_overlay(case, suffix=''):
     for region, side in [('r', 'start'), ('rr', 'end')]:
         dfout[region] = dfout[side].map(hash2zone)
 
-    unresolved = dfout.loc[dfout[['r', 'rr']].isnull().any(axis=1)]
+    unresolved = dfout.loc[dfout[['r', 'rr']].isnull().any(axis=1)].copy()
     if len(unresolved):
-        print(unresolved)
-        raise KeyError(
-            f'{len(unresolved)} zone hashes in {fpath.name} are missing from'
-            f' inputs/zones/{sw.GSw_ZoneSet}/zonehash.csv'
+        countyhash2zone = get_countyhash2zone(case, **kwargs)
+        for zone, side in [('start_zone', 'start'), ('end_zone', 'end')]:
+            unresolved[zone] = unresolved[side].map(countyhash2zone)
+
+        unknown = unresolved.loc[unresolved[['start_zone', 'end_zone']].isnull().any(axis=1)]
+        if len(unknown):
+            print(unknown)
+            raise KeyError(
+                f'{len(unknown)} hashes in {fpath.name} match neither a zone in'
+                f' inputs/zones/{sw.GSw_ZoneSet}/zonehash.csv nor a county in'
+                f' inputs/zones/{sw.GSw_ZoneSet}/county2zone.csv'
+            )
+
+        datacols = ['MW_forward', 'MW_reverse']
+        has_capacity = set(datacols).issubset(dfout.columns)
+        dropped = [
+            ('fall within a single multi-county zone',
+             unresolved.loc[unresolved.start_zone == unresolved.end_zone]),
+            ('connect to a multi-county zone',
+             unresolved.loc[unresolved.start_zone != unresolved.end_zone]),
+        ]
+        for reason, entries in dropped:
+            message = (
+                f'county_overlay: dropping {len(entries)} entries from {fpath.name}'
+                f' that {reason}'
+            )
+            if has_capacity:
+                message += f' ({entries[datacols].sum().sum():.1f} MW)'
+            print(message)
+
+        dfout = dfout.drop(index=unresolved.index)
+        print(
+            f'county_overlay: keeping {len(dfout)} entries from {fpath.name}'
+            f' for GSw_ZoneSet={sw.GSw_ZoneSet}'
         )
+        if not len(dfout):
+            raise ValueError(
+                f'No entries in {fpath.name} can be placed on'
+                f' GSw_ZoneSet={sw.GSw_ZoneSet}; every entry falls within or connects to'
+                ' a multi-county zone'
+            )
     return dfout
 
 
-def get_county_overlay_cost_distance(case):
-    """Get the cost distance for the county overlay."""
-    dfout = read_county_overlay(case, suffix='_cost_distance')
+def get_county_overlay_cost_distance(case, **kwargs):
+    dfout = read_county_overlay(case, suffix='_cost_distance', **kwargs)
     if dfout is None:
         return None
 
-    sw = reeds.io.get_switches(case)
+    sw = reeds.io.get_switches(case, **kwargs)
     hashfunc = reeds.inputs.get_itl_config()['hashfunc']
     zone2latlon = pd.read_csv(
         Path(reeds.io.reeds_path, 'inputs', 'zones', sw.GSw_ZoneSet, 'zonehash.csv'),
@@ -125,7 +173,6 @@ def get_county_overlay_cost_distance(case):
 
 
 def apply_county_overlay(case, trancap_init_ac, interface_params):
-    """Apply the county overlay to the initial AC transmission capacities."""
     overlay = read_county_overlay(case)
     if overlay is None:
         return trancap_init_ac
@@ -163,6 +210,15 @@ def apply_county_overlay(case, trancap_init_ac, interface_params):
         aligned, columns=indices + ['MW_forward', 'MW_reverse', 'source', 'in_base'],
     )
 
+    mislabeled = aligned.loc[aligned.in_base != (aligned.source == 'uprate')]
+    if len(mislabeled):
+        print(mislabeled)
+        raise ValueError(
+            f"{len(mislabeled)} county_overlay entries have a 'source' that disagrees with"
+            " the initial network: 'uprate' requires an existing interface and 'newlink'"
+            " requires a new one"
+        )
+
     newlinks = aligned.loc[~aligned.in_base]
     uncosted = [
         (r, rr) for r, rr in newlinks[indices].itertuples(index=False, name=None)
@@ -174,6 +230,25 @@ def apply_county_overlay(case, trancap_init_ac, interface_params):
             f'{len(uncosted)} county_overlay newlink interfaces have no cost or distance.'
             ' Add them to the matching _cost_distance.csv overlay file.'
         )
+
+    hierarchy = reeds.io.get_hierarchy(case)
+    modeled = aligned.loc[
+        aligned.r.isin(hierarchy.index) & aligned.rr.isin(hierarchy.index)
+    ]
+    crossing = modeled.loc[
+        modeled.r.map(hierarchy.transgrp) != modeled.rr.map(hierarchy.transgrp)
+    ]
+    print(
+        f'county_overlay: added {modeled[datacols].sum().sum():.1f} MW across'
+        f' {len(modeled)} interfaces in the modeled region'
+        f' ({(modeled.source == "uprate").sum()} uprate, {(~modeled.in_base).sum()} newlink);'
+        f' {len(aligned) - len(modeled)} interfaces are outside it'
+    )
+    print(
+        f'county_overlay: {len(crossing)} interfaces carrying'
+        f' {crossing[datacols].sum().sum():.1f} MW cross a transgrp boundary and remain'
+        ' subject to the unmodified trancap_init_transgroup limits'
+    )
 
     dfout = (
         pd.concat([trancap_init_ac, aligned.assign(trtype='AC')[trancap_init_ac.columns]])
@@ -188,7 +263,7 @@ def get_interface_params(case, **kwargs):
     scalars = reeds.io.get_scalars(case)
 
     interface_params = reeds.inputs.get_distances(case)
-    overlay_cost_distance = get_county_overlay_cost_distance(case)
+    overlay_cost_distance = get_county_overlay_cost_distance(case, **kwargs)
     if overlay_cost_distance is not None:
         interface_params = pd.concat(
             [interface_params, overlay_cost_distance], ignore_index=True,
@@ -262,7 +337,17 @@ def get_interface_params(case, **kwargs):
         Path(reeds.io.reeds_path, 'inputs', 'transmission', 'dollaryear.csv'), index_col=0,
     ).squeeze(1)
 
-    deflator = inflatable[input_dollar_year['transmission_cost_distance.csv'], int(sw.dollar_year)]
+    cost_files = ['transmission_cost_distance.csv']
+    if sw.GSw_TransCountyOverlay != 'none':
+        cost_files.append(f'{sw.GSw_TransCountyOverlay}_cost_distance.csv')
+    cost_dollar_years = set(input_dollar_year[f] for f in cost_files)
+    if len(cost_dollar_years) > 1:
+        raise ValueError(
+            f'{cost_files} have different dollar years ({sorted(cost_dollar_years)}) but a'
+            ' single deflator is applied to all of interface_params. Deflate each source'
+            ' file before concatenating them in get_interface_params.'
+        )
+    deflator = inflatable[input_dollar_year[cost_files[0]], int(sw.dollar_year)]
     interface_params[f'USD{sw.dollar_year}perMW'] = (
         interface_params['cost_MUSD'] * 1e6
         / interface_params['MW']
