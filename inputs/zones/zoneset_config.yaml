@@ -13,3 +13,7 @@ reeds2pras_unitsize_unconstrain_counties:
 - PJMcounty
 - UTcounty
 - WIcounty
+county_overlay:
+- z3109
+- PJMcounty
+- UTcounty
